@@ -17,19 +17,41 @@ import java.util.zip.Adler32
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 
-/** Thread-safe [PixelSource] over a fully loaded pixel array. */
+/** Thread-safe [PixelSource] over a fully loaded `0xAARRGGBB` pixel array with [stride] ints per row. */
 class IntArrayPixelSource(
     override val width: Int,
     override val height: Int,
     override val hasAlpha: Boolean,
     private val pixels: IntArray,
+    private val stride: Int = width,
 ) : PixelSource {
     init {
-        require(pixels.size >= width * height) { "pixel array too small for ${width}x$height" }
+        require(stride >= width) { "stride $stride is smaller than width $width" }
+        require(pixels.size >= stride * (height - 1) + width) { "pixel array too small for ${width}x$height" }
     }
 
     override fun readRow(y: Int, buffer: IntArray) {
-        System.arraycopy(pixels, y * width, buffer, 0, width)
+        System.arraycopy(pixels, y * stride, buffer, 0, width)
+    }
+
+    companion object {
+        /**
+         * Wraps raw `ARGB_8888` bitmap memory copied into an int array on a little-endian device, where each
+         * int reads as `0xAABBGGRR`. Swaps red and blue in place to give `0xAARRGGBB`.
+         */
+        fun fromRgba8888(
+            width: Int,
+            height: Int,
+            hasAlpha: Boolean,
+            raw: IntArray,
+            stride: Int = width,
+        ): IntArrayPixelSource {
+            for (i in raw.indices) {
+                val v = raw[i]
+                raw[i] = (v and 0xFF00FF00.toInt()) or ((v and 0xFF) shl 16) or ((v ushr 16) and 0xFF)
+            }
+            return IntArrayPixelSource(width, height, hasAlpha, raw, stride)
+        }
     }
 }
 
@@ -65,15 +87,25 @@ object ScaledPngWriter {
         0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
     )
 
-    private val PRESERVED_CHUNK_TYPES = setOf(
+    /** Chunks that say which colour space the pixel values are in. */
+    private val COLOUR_CHUNK_TYPES = setOf(
         "sRGB",
         "iCCP",
         "cICP",
         "gAMA",
         "cHRM",
+    )
+
+    private val PRESERVED_CHUNK_TYPES = COLOUR_CHUNK_TYPES + setOf(
         "sBIT",
         "eXIf",
     )
+
+    /**
+     * True if [chunks] describe the source's colour space. Pixels written with them must keep their
+     * original values; without them the output is read as sRGB.
+     */
+    fun carriesColourSpace(chunks: List<PngChunk>): Boolean = chunks.any { it.type in COLOUR_CHUNK_TYPES }
 
     /** Extracts preserved ancillary chunks from [file] in original order without decoding pixels. */
     fun extractAncillaryChunks(file: File): List<PngChunk> =

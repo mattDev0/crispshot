@@ -18,6 +18,7 @@ android {
         versionCode 5
         versionName "1.1.0"
 
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
     // Release signing comes from the environment (CI secrets). Without it, release builds are unsigned.
@@ -82,4 +83,7 @@ dependencies {
     testImplementation libs.junit
     testImplementation libs.kotlinx.coroutines.test
     testImplementation libs.org.json
+
+    androidTestImplementation libs.androidx.test.runner
+    androidTestImplementation libs.androidx.test.ext.junit
 }

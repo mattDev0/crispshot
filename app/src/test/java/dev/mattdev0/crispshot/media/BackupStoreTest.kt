@@ -65,4 +65,47 @@ class BackupStoreTest {
         assertFalse(store.hasBackup(1L))
         assertTrue(store.hasBackup(2L))
     }
+
+    @Test
+    fun writeMarkers_roundTripAndClear() {
+        val dir = tempFolder.newFolder("originals")
+        val store = BackupStore(dir)
+        store.markWriteStarted(WriteMarker(5L, 2160, 4800, 1_234L))
+        store.markWriteStarted(WriteMarker(6L, 3840, 2160, 99L))
+
+        assertEquals(
+            listOf(WriteMarker(5L, 2160, 4800, 1_234L), WriteMarker(6L, 3840, 2160, 99L)),
+            store.interruptedWrites().sortedBy { it.mediaId },
+        )
+
+        store.clearWriteMarker(5L)
+        assertEquals(listOf(6L), store.interruptedWrites().map { it.mediaId })
+        assertTrue(dir.listFiles()!!.none { it.name.endsWith(".tmp") })
+    }
+
+    @Test
+    fun unreadableMarker_isDropped() {
+        val dir = tempFolder.newFolder("originals")
+        java.io.File(dir, "9.writing").writeText("{not json")
+
+        assertTrue(BackupStore(dir).interruptedWrites().isEmpty())
+        assertFalse(java.io.File(dir, "9.writing").exists())
+    }
+
+    @Test
+    fun deleteAndPrune_removeTheMarkerWithTheBackup() {
+        val store = BackupStore(tempFolder.newFolder("originals"))
+        val sevenDaysMs = 7L * 24 * 60 * 60 * 1000
+        val now = 10_000_000_000L
+        store.save(sampleRow(1L), ByteArrayInputStream(byteArrayOf(10)), nowMs = now - sevenDaysMs - 1_000L)
+        store.markWriteStarted(WriteMarker(1L, 2160, 4800, 10L))
+        store.save(sampleRow(2L), ByteArrayInputStream(byteArrayOf(20)), nowMs = now)
+        store.markWriteStarted(WriteMarker(2L, 2160, 4800, 10L))
+
+        store.pruneOlderThan(sevenDaysMs, nowMs = now)
+        assertEquals(listOf(2L), store.interruptedWrites().map { it.mediaId })
+
+        store.delete(2L)
+        assertTrue(store.interruptedWrites().isEmpty())
+    }
 }

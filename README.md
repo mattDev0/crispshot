@@ -48,8 +48,9 @@ screenshot editor saves over the original or saves a new copy.
   received through Quick Share (`Download/Quick Share/`, file names starting with "Screenshot").
   Nothing else on the phone is modified.
 - **Safe.** The original file is backed up first, and the new file is verified before and after
-  writing, with an automatic rollback on any failure. Originals are kept for 7 days and can be restored
-  from the app.
+  writing, with an automatic rollback on any failure. If the write is cut short (for example the phone
+  switches off), the original is put back the next time Crispshot runs. Originals are kept for 7 days
+  and can be restored from the app, and screenshots that couldn't be enlarged are listed there too.
 - **Lossless.** Output PNGs are pixel-exact enlargements and keep the original's colour profile and EXIF
   data. The work runs on all background cores and usually takes under 0.2 s.
 - **Cropped screenshots** use 3× or 4× when 2× isn't enough, and an exact fit to 2800 px otherwise.

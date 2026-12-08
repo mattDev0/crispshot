@@ -6,6 +6,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import kotlin.coroutines.cancellation.CancellationException
 
 /** How the target file was opened for writing. */
 enum class WritePath {
@@ -63,8 +64,9 @@ sealed interface RestoreResult {
 
 /**
  * Safely replaces a screenshot in-place with its upscaled version:
- * backup -> upscale to temp -> verify bounds -> write -> restore mtime -> rescan -> verify target.
- * Rolls back from backup if any write or verification step fails.
+ * backup -> upscale to temp -> verify bounds -> mark -> write -> verify target -> unmark -> rescan.
+ * Rolls back from backup if any write or verification step fails. The marker lets
+ * [recoverInterrupted] repair a file left half-written when the app is killed mid-write.
  */
 class InPlaceWriter(
     private val mediaIo: MediaIo,
@@ -101,8 +103,10 @@ class InPlaceWriter(
                 )
             }
 
-            // 3. Overwrite the target (MediaStore "wt", fallback to FileOutputStream).
+            // 3. Overwrite the target (MediaStore "wt", fallback to FileOutputStream). Record the write
+            // first, so if the app is killed before it's confirmed, the next run can repair the file.
             val tWriteStart = System.currentTimeMillis()
+            backupStore.markWriteStarted(WriteMarker(row.id, plan.targetWidth, plan.targetHeight, tempFile.length()))
             targetTouched = true
             val openResult = mediaIo.openWriteTruncate(row)
             openResult.stream.use { out ->
@@ -127,6 +131,7 @@ class InPlaceWriter(
                     restoredFromBackup = restored,
                 )
             }
+            backupStore.clearWriteMarker(row.id)
 
             // 4. Rescan so MediaStore sees the new mtime/size and updates WIDTH/HEIGHT, then restore mtime.
             val tRescanStart = System.currentTimeMillis()
@@ -178,37 +183,77 @@ class InPlaceWriter(
         }
     }
 
-    /** Restores the original screenshot bytes for [mediaId] from [BackupStore]. */
-    suspend fun restore(mediaId: Long, currentRow: MediaRow? = null): RestoreResult {
+    /**
+     * Restores the original screenshot bytes for [mediaId] from [BackupStore]. [beforeWrite] runs once
+     * the backup is found, before the file is touched.
+     */
+    override suspend fun restore(
+        mediaId: Long,
+        currentRow: MediaRow?,
+        beforeWrite: suspend (BackupMetadata) -> Unit,
+    ): RestoreResult {
         val meta = backupStore.readMetadata(mediaId)
             ?: return RestoreResult.Failure("No backup metadata for id=$mediaId")
-        val backupStream = backupStore.openBackupStream(mediaId)
+        val backupFile = backupStore.backupFile(mediaId)
             ?: return RestoreResult.Failure("Backup bytes missing for id=$mediaId")
-
-        val targetRow = currentRow ?: MediaRow(
-            id = meta.mediaId,
-            displayName = meta.displayName,
-            relativePath = meta.relativePath,
-            dataPath = meta.dataPath,
-            width = meta.width,
-            height = meta.height,
-            mimeType = meta.mimeType,
-            dateAddedSec = meta.dateModifiedSec,
-            dateModifiedSec = meta.dateModifiedSec,
-            sizeBytes = meta.sizeBytes,
-        )
+        val targetRow = currentRow ?: meta.toRow()
 
         return try {
+            beforeWrite(meta)
             val openResult = mediaIo.openWriteTruncate(targetRow)
             openResult.stream.use { out ->
-                backupStream.use { input -> input.copyTo(out) }
+                FileInputStream(backupFile).use { input -> input.copyTo(out) }
             }
+            backupStore.clearWriteMarker(mediaId)
             mediaIo.setLastModified(targetRow, meta.dateModifiedSec)
             mediaIo.rescan(targetRow)
             RestoreResult.Success(meta, openResult.pathUsed)
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             RestoreResult.Failure(t.message ?: t::class.java.simpleName)
         }
+    }
+
+    /**
+     * Repairs screenshots left half-written because the app was killed between emptying the file and
+     * confirming the new one. A file that was fully written, or has since been changed by something
+     * else (it decodes to a different size), is left alone. Returns how many files were put back.
+     */
+    override suspend fun recoverInterrupted(): Int {
+        var repaired = 0
+        for (marker in backupStore.interruptedWrites()) {
+            val meta = backupStore.readMetadata(marker.mediaId)
+            if (meta == null || backupStore.backupFile(marker.mediaId) == null) {
+                backupStore.clearWriteMarker(marker.mediaId)
+                continue
+            }
+            val row = meta.toRow()
+            val length = try {
+                mediaIo.openRead(row).use { it.countBytes() }
+            } catch (e: Exception) {
+                // Can't read it now (deleted, or no access). Keep the marker; it expires with the backup.
+                logWarn("recovery could not read id=${marker.mediaId}: ${e.message}")
+                continue
+            }
+            if (length == marker.sizeBytes) {
+                // The write finished; only the confirmation was lost.
+                backupStore.clearWriteMarker(marker.mediaId)
+                mediaIo.rescan(row)
+                continue
+            }
+            val bounds = runCatching { mediaIo.openRead(row).use { scaler.readStreamBounds(it) } }.getOrNull()
+            if (bounds != null && bounds != (marker.width to marker.height)) {
+                // A complete image of another size: the write never started, or the file was edited since.
+                backupStore.clearWriteMarker(marker.mediaId)
+                continue
+            }
+            when (val result = restore(marker.mediaId, null) {}) {
+                is RestoreResult.Success -> repaired++
+                is RestoreResult.Failure -> logWarn("recovery failed for id=${marker.mediaId}: ${result.reason}")
+            }
+        }
+        return repaired
     }
 
     private suspend fun rollback(row: MediaRow): Boolean {
@@ -218,12 +263,36 @@ class InPlaceWriter(
             openResult.stream.use { out ->
                 backupStream.use { input -> input.copyTo(out) }
             }
+            backupStore.clearWriteMarker(row.id)
             mediaIo.setLastModified(row, row.dateModifiedSec)
             mediaIo.rescan(row)
             true
         } catch (t: Throwable) {
             logWarn("rollback failed for id=${row.id}: ${t.message}")
             false
+        }
+    }
+
+    private fun BackupMetadata.toRow() = MediaRow(
+        id = mediaId,
+        displayName = displayName,
+        relativePath = relativePath,
+        dataPath = dataPath,
+        width = width,
+        height = height,
+        mimeType = mimeType,
+        dateAddedSec = dateModifiedSec,
+        dateModifiedSec = dateModifiedSec,
+        sizeBytes = sizeBytes,
+    )
+
+    private fun InputStream.countBytes(): Long {
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = read(buffer)
+            if (n < 0) return total
+            total += n
         }
     }
 }

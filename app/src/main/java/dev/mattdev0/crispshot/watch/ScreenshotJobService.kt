@@ -8,6 +8,8 @@ import android.os.Build
 import android.util.Log
 import dev.mattdev0.crispshot.App
 import dev.mattdev0.crispshot.media.BackupPruneWorker
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -23,7 +25,12 @@ import kotlinx.coroutines.launch
 class ScreenshotJobService : JobService() {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val jobDispatcher = Dispatchers.IO.limitedParallelism(1)
-    private val serviceScope = CoroutineScope(SupervisorJob() + jobDispatcher)
+    private val serviceScope = CoroutineScope(
+        SupervisorJob() + jobDispatcher + CoroutineExceptionHandler { _, t ->
+            // Last resort: an uncaught error would otherwise kill the app in the background.
+            Log.e(App.LOG_TAG, "job coroutine failed", t)
+        },
+    )
 
     @Volatile
     private var activeJob: Job? = null
@@ -44,14 +51,14 @@ class ScreenshotJobService : JobService() {
             try {
                 app.processor.processIds(idsArg)
                 pruneIfDue(app)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // For example a settings write failing on a full disk. The next new image runs the job again.
+                Log.e(App.LOG_TAG, "job failed", e)
             } finally {
                 if (!stopped) {
-                    if (app.settings.isEnabled()) {
-                        // Reschedule only after processing finishes so JobScheduler doesn't stop us early.
-                        ScreenshotJob.schedule(applicationContext)
-                    } else {
-                        jobFinished(params, false)
-                    }
+                    finishOrReschedule(app, params)
                 }
             }
         }
@@ -69,6 +76,24 @@ class ScreenshotJobService : JobService() {
     override fun onDestroy() {
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private suspend fun finishOrReschedule(app: App, params: JobParameters) {
+        val enabled = try {
+            app.settings.isEnabled()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Keep watching rather than stop silently because the setting couldn't be read.
+            Log.w(App.LOG_TAG, "job could not read Auto-HD setting; rescheduling", e)
+            true
+        }
+        if (enabled) {
+            // Reschedule only after processing finishes so JobScheduler doesn't stop us early.
+            ScreenshotJob.schedule(applicationContext)
+        } else {
+            jobFinished(params, false)
+        }
     }
 
     private suspend fun pruneIfDue(app: App) {

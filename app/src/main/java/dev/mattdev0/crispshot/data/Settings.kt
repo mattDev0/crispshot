@@ -2,21 +2,29 @@ package dev.mattdev0.crispshot.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.mattdev0.crispshot.media.WritePath
 import dev.mattdev0.crispshot.policy.ProcessedSize
+import java.io.IOException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "crispshot_settings")
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "crispshot_settings",
+    // A damaged settings file would otherwise throw on every read; start again from the defaults.
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 /** Single processed screenshot record shown in the UI recent log. */
 data class LogEntry(
@@ -27,30 +35,38 @@ data class LogEntry(
     val newWidth: Int,
     val newHeight: Int,
     val elapsedMs: Long,
-    val writePath: WritePath,
+    val writePath: WritePath?,
     val timestampMs: Long,
     val restored: Boolean = false,
+    /** Why enlarging failed, or null when it worked. */
+    val failure: String? = null,
 )
 
 /** DataStore-backed preferences: Auto-HD flag, Quick Share toggle, processed sizes (500), and recent log (30). */
 class Settings(private val context: Context) {
-    val enabledFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    private val data: Flow<Preferences> = context.dataStore.data
+
+    /** For the UI: a failed read shows the defaults instead of crashing the screen. */
+    private val uiData: Flow<Preferences> = data.catch { e ->
+        if (e is IOException) emit(emptyPreferences()) else throw e
+    }
+
+    val enabledFlow: Flow<Boolean> = uiData.map { prefs ->
         prefs[KEY_ENABLED] ?: false
     }
 
-    val quickShareEnabledFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val quickShareEnabledFlow: Flow<Boolean> = uiData.map { prefs ->
         prefs[KEY_QUICK_SHARE_ENABLED] ?: true
     }
 
-    private val processedFlow: Flow<Map<Long, ProcessedSize>> = context.dataStore.data.map { prefs ->
-        parseProcessed(prefs[KEY_PROCESSED_IDS]).toMap()
-    }
-
-    val recentLogFlow: Flow<List<LogEntry>> = context.dataStore.data.map { prefs ->
+    val recentLogFlow: Flow<List<LogEntry>> = uiData.map { prefs ->
         parseLogEntries(prefs[KEY_RECENT_LOG])
     }
 
-    suspend fun isEnabled(): Boolean = enabledFlow.first()
+    // The suspend getters below throw on a failed read, so background callers can tell it apart from
+    // a real value (for example, keep watching rather than treat an unreadable file as "Auto-HD off").
+
+    suspend fun isEnabled(): Boolean = data.first()[KEY_ENABLED] ?: false
 
     suspend fun setEnabled(enabled: Boolean) {
         context.dataStore.edit { prefs ->
@@ -58,7 +74,7 @@ class Settings(private val context: Context) {
         }
     }
 
-    suspend fun isQuickShareEnabled(): Boolean = quickShareEnabledFlow.first()
+    suspend fun isQuickShareEnabled(): Boolean = data.first()[KEY_QUICK_SHARE_ENABLED] ?: true
 
     suspend fun setQuickShareEnabled(enabled: Boolean) {
         context.dataStore.edit { prefs ->
@@ -66,9 +82,7 @@ class Settings(private val context: Context) {
         }
     }
 
-    suspend fun getLastPruneMs(): Long = context.dataStore.data.map { prefs ->
-        prefs[KEY_LAST_PRUNE_MS] ?: 0L
-    }.first()
+    suspend fun getLastPruneMs(): Long = data.first()[KEY_LAST_PRUNE_MS] ?: 0L
 
     suspend fun setLastPruneMs(timestampMs: Long) {
         context.dataStore.edit { prefs ->
@@ -76,7 +90,7 @@ class Settings(private val context: Context) {
         }
     }
 
-    suspend fun getProcessed(): Map<Long, ProcessedSize> = processedFlow.first()
+    suspend fun getProcessed(): Map<Long, ProcessedSize> = parseProcessed(data.first()[KEY_PROCESSED_IDS]).toMap()
 
     /** Records the size [mediaId] had when Crispshot finished with it; keeps the newest entries. */
     suspend fun markProcessed(mediaId: Long, size: ProcessedSize) {
@@ -127,9 +141,13 @@ class Settings(private val context: Context) {
             buildList(array.length()) {
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
-                    val path = runCatching {
-                        WritePath.valueOf(obj.optString("writePath", WritePath.MEDIASTORE.name))
-                    }.getOrDefault(WritePath.MEDIASTORE)
+                    val failure = if (obj.isNull("failure")) null else obj.getString("failure")
+                    // Entries before failures were logged always had a path; failed ones have none.
+                    val path = if (obj.isNull("writePath")) {
+                        if (failure == null) WritePath.MEDIASTORE else null
+                    } else {
+                        runCatching { WritePath.valueOf(obj.getString("writePath")) }.getOrDefault(WritePath.MEDIASTORE)
+                    }
                     add(
                         LogEntry(
                             mediaId = obj.getLong("mediaId"),
@@ -142,6 +160,7 @@ class Settings(private val context: Context) {
                             writePath = path,
                             timestampMs = obj.getLong("timestampMs"),
                             restored = obj.optBoolean("restored", false),
+                            failure = failure,
                         ),
                     )
                 }
@@ -161,9 +180,10 @@ class Settings(private val context: Context) {
                     put("newWidth", entry.newWidth)
                     put("newHeight", entry.newHeight)
                     put("elapsedMs", entry.elapsedMs)
-                    put("writePath", entry.writePath.name)
+                    entry.writePath?.let { put("writePath", it.name) }
                     put("timestampMs", entry.timestampMs)
                     put("restored", entry.restored)
+                    entry.failure?.let { put("failure", it) }
                 },
             )
         }

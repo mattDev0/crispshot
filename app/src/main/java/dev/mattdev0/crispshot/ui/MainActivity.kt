@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings as AndroidSettings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,6 +16,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -35,9 +37,9 @@ import androidx.lifecycle.lifecycleScope
 import dev.mattdev0.crispshot.App
 import dev.mattdev0.crispshot.media.BackupPruneWorker
 import dev.mattdev0.crispshot.media.RestoreResult
-import dev.mattdev0.crispshot.policy.ProcessedSize
 import dev.mattdev0.crispshot.watch.ScreenshotJob
 import dev.mattdev0.crispshot.watch.ToggleTileService
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -50,6 +52,14 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch(Dispatchers.IO) {
             BackupPruneWorker.schedule(applicationContext)
+            try {
+                // Repair a screenshot left half-written by an earlier run before showing the log.
+                app.processor.recoverInterrupted()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(App.LOG_TAG, "recovery on open failed", e)
+            }
         }
 
         setContent {
@@ -81,6 +91,8 @@ class MainActivity : ComponentActivity() {
                     ScreenshotJob.schedule(this@MainActivity)
                 }
                 jobScheduled = ScreenshotJob.isScheduled(this@MainActivity)
+                // Access may have changed in Settings; let the tile show it.
+                ToggleTileService.requestSync(this@MainActivity)
                 refreshTick++
             }
 
@@ -114,6 +126,17 @@ class MainActivity : ComponentActivity() {
                     snackbarHostState = snackbarHostState,
                     onToggleAutoHd = { next ->
                         scope.launch {
+                            // Access can change without the screen resuming, so check it afresh.
+                            setupStatus = readSetupStatus()
+                            if (next && !setupStatus.allFilesGranted) {
+                                // Without it every screenshot would be skipped while the switch says "on".
+                                val result = snackbarHostState.showSnackbar(
+                                    message = "Allow all-files access first",
+                                    actionLabel = "Allow",
+                                )
+                                if (result == SnackbarResult.ActionPerformed) openAllFilesSettings()
+                                return@launch
+                            }
                             app.settings.setEnabled(next)
                             if (next) {
                                 ScreenshotJob.schedule(this@MainActivity)
@@ -144,18 +167,11 @@ class MainActivity : ComponentActivity() {
                     },
                     onRestore = { mediaId ->
                         scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                val row = app.mediaStoreRepo.queryById(mediaId)
-                                app.inPlaceWriter.restore(mediaId, row)
-                            }
+                            // Runs between batches and records the original's size before writing it,
+                            // so the job doesn't enlarge it again.
+                            val result = withContext(Dispatchers.IO) { app.processor.restore(mediaId) }
                             when (result) {
                                 is RestoreResult.Success -> {
-                                    app.settings.markRestored(mediaId)
-                                    // Record the restored size so the original isn't enlarged again.
-                                    app.settings.markProcessed(
-                                        mediaId,
-                                        ProcessedSize(result.metadata.width, result.metadata.height),
-                                    )
                                     refreshTick++
                                     snackbarHostState.showSnackbar(
                                         "Restored ${result.metadata.displayName} (${result.metadata.width}×${result.metadata.height})",

@@ -22,6 +22,17 @@ data class BackupMetadata(
 )
 
 /**
+ * Records that Crispshot started writing over screenshot [mediaId] with a [width]x[height] image of
+ * [sizeBytes] bytes, so a write cut short by the app being killed can be found and repaired later.
+ */
+data class WriteMarker(
+    val mediaId: Long,
+    val width: Int,
+    val height: Int,
+    val sizeBytes: Long,
+)
+
+/**
  * Manages original-byte backups in app-private `filesDir/originals/`.
  *
  * Uses `org.json.JSONObject` so backup/restore/pruning can be unit-tested on the JVM.
@@ -125,6 +136,59 @@ class BackupStore(private val originalsDir: File) {
             File(originalsDir, "$mediaId.jpg").delete()
         }
         metadataFile(mediaId).delete()
+        markerFile(mediaId).delete()
+    }
+
+    /** Durably records [marker] before the screenshot is emptied for rewriting. */
+    fun markWriteStarted(marker: WriteMarker) {
+        if (!originalsDir.exists() && !originalsDir.mkdirs()) {
+            throw IllegalStateException("Cannot create backup dir: $originalsDir")
+        }
+        val json = JSONObject().apply {
+            put("mediaId", marker.mediaId)
+            put("width", marker.width)
+            put("height", marker.height)
+            put("sizeBytes", marker.sizeBytes)
+        }
+        val tmp = File(originalsDir, "${marker.mediaId}$MARKER_SUFFIX.tmp")
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(json.toString().toByteArray(Charsets.UTF_8))
+                out.fd.sync()
+            }
+            val target = markerFile(marker.mediaId)
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                throw IllegalStateException("Failed to write marker: $target")
+            }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
+    }
+
+    /** Removes the marker once the write is confirmed or the original is back in place. */
+    fun clearWriteMarker(mediaId: Long) {
+        markerFile(mediaId).delete()
+    }
+
+    /** Writes that started but were never confirmed or undone. Unreadable markers are dropped. */
+    fun interruptedWrites(): List<WriteMarker> {
+        val files = originalsDir.listFiles { f -> f.name.endsWith(MARKER_SUFFIX) } ?: return emptyList()
+        return files.mapNotNull { file ->
+            runCatching {
+                val json = JSONObject(file.readText())
+                WriteMarker(
+                    mediaId = json.getLong("mediaId"),
+                    width = json.getInt("width"),
+                    height = json.getInt("height"),
+                    sizeBytes = json.getLong("sizeBytes"),
+                )
+            }.getOrElse {
+                file.delete()
+                null
+            }
+        }
     }
 
     /** Deletes backup pairs older than [maxAgeMs] relative to [nowMs]. Returns number of removed backups. */
@@ -146,6 +210,8 @@ class BackupStore(private val originalsDir: File) {
     }
 
     private fun metadataFile(mediaId: Long): File = File(originalsDir, "$mediaId.json")
+
+    private fun markerFile(mediaId: Long): File = File(originalsDir, "$mediaId$MARKER_SUFFIX")
 
     private fun metadataToJson(meta: BackupMetadata): JSONObject = JSONObject().apply {
         put("mediaId", meta.mediaId)
@@ -174,4 +240,8 @@ class BackupStore(private val originalsDir: File) {
         backedUpAtMs = json.getLong("backedUpAtMs"),
         backupFileName = json.getString("backupFileName"),
     )
+
+    private companion object {
+        const val MARKER_SUFFIX = ".writing"
+    }
 }

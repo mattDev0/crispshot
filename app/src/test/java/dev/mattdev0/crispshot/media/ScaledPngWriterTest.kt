@@ -295,4 +295,34 @@ class ScaledPngWriterTest {
         assertEquals(whole, ScaledPngWriter.adler32Combine(1L, whole, data.size.toLong()))
         assertEquals(whole, ScaledPngWriter.adler32Combine(whole, 1L, 0L))
     }
+
+    @Test
+    fun fromRgba8888_swapsRedAndBlueAndSkipsRowPadding() {
+        // Bitmap memory holds bytes R, G, B, A; read as little-endian ints that is 0xAABBGGRR.
+        val raw = ByteBuffer.allocate(3 * 2 * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val bytes = byteArrayOf(
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x7F, 0, 0, 0, 0, // row 0 + 1 pixel of padding
+            0x01, 0x02, 0x03, 0xFF.toByte(), 0x0A, 0x0B, 0x0C, 0x0D, 0, 0, 0, 0, // row 1 + padding
+        )
+        raw.put(bytes).flip()
+        val ints = IntArray(6).also { raw.asIntBuffer().get(it) }
+
+        val source = IntArrayPixelSource.fromRgba8888(width = 2, height = 2, hasAlpha = true, raw = ints, stride = 3)
+
+        val row = IntArray(2)
+        source.readRow(0, row)
+        assertArrayEquals(intArrayOf(0x44112233, 0x7F556677), row)
+        source.readRow(1, row)
+        assertArrayEquals(intArrayOf(0xFF010203.toInt(), 0x0D0A0B0C), row)
+    }
+
+    @Test
+    fun carriesColourSpace_isTrueOnlyForColourChunks() {
+        val exif = PngChunk("eXIf", ByteArray(8))
+        assertTrue(!ScaledPngWriter.carriesColourSpace(emptyList()))
+        assertTrue(!ScaledPngWriter.carriesColourSpace(listOf(exif, PngChunk("sBIT", ByteArray(3)))))
+        for (type in listOf("sRGB", "iCCP", "cICP", "gAMA", "cHRM")) {
+            assertTrue(type, ScaledPngWriter.carriesColourSpace(listOf(exif, PngChunk(type, ByteArray(4)))))
+        }
+    }
 }

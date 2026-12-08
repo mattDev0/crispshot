@@ -8,6 +8,7 @@ import dev.mattdev0.crispshot.policy.ScalePlan
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.IntBuffer
 
 /** Per-step durations returned by [ImageScaler.upscaleToFile]. */
 data class ScaleMetrics(
@@ -20,6 +21,9 @@ interface ImageScaler {
     fun upscaleToFile(inputFile: File, outputFile: File, plan: ScalePlan, mimeType: String): ScaleMetrics
     fun verifyBounds(file: File, expectedWidth: Int, expectedHeight: Int): Boolean
     fun verifyStreamBounds(input: InputStream, expectedWidth: Int, expectedHeight: Int): Boolean
+
+    /** Returns the encoded size of the image in [input], or null if its header can't be read. */
+    fun readStreamBounds(input: InputStream): Pair<Int, Int>?
 }
 
 /**
@@ -41,21 +45,31 @@ class Upscaler(
         var srcBitmap: Bitmap? = null
         var scaledBitmap: Bitmap? = null
         try {
+            val isJpeg = mimeType.equals("image/jpeg", ignoreCase = true)
+            val factor = plan.factor
+            // The streaming PNG path writes the decoded values back out, so it needs them unpremultiplied.
+            val streamingPng = !isJpeg && !plan.filter && factor != null
+
             val tDecodeStart = System.currentTimeMillis()
-            val source = ImageDecoder.createSource(inputFile)
-            srcBitmap = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                decoder.isMutableRequired = false
+            srcBitmap = decode(inputFile, unpremultiplied = streamingPng)
+            if (streamingPng && srcBitmap.config != Bitmap.Config.ARGB_8888) {
+                // For example a 16-bit PNG, which decodes to RGBA_F16: scale it as a normal bitmap instead.
+                srcBitmap.recycle()
+                srcBitmap = decode(inputFile, unpremultiplied = false)
             }
             val tDecodeEnd = System.currentTimeMillis()
 
-            val isJpeg = mimeType.equals("image/jpeg", ignoreCase = true)
-            val factor = plan.factor
             outputFile.parentFile?.mkdirs()
 
-            if (!isJpeg && !plan.filter && factor != null && srcBitmap.config == Bitmap.Config.ARGB_8888) {
+            if (streamingPng && srcBitmap.config == Bitmap.Config.ARGB_8888) {
                 val ancillary = ScaledPngWriter.extractAncillaryChunks(inputFile)
-                val pixelSource = loadPixels(srcBitmap)
+                // Keep the decoded values untouched when the source's colour chunks are copied with them.
+                // Otherwise (no colour chunks, or not a PNG) convert to sRGB, which an untagged PNG means.
+                val pixelSource = if (ScaledPngWriter.carriesColourSpace(ancillary)) {
+                    loadRawPixels(srcBitmap)
+                } else {
+                    loadSrgbPixels(srcBitmap)
+                }
                 // The pixels now live in an array that the encoder threads share; free the bitmap early.
                 srcBitmap.recycle()
                 FileOutputStream(outputFile).use { out ->
@@ -106,13 +120,34 @@ class Upscaler(
         input: InputStream,
         expectedWidth: Int,
         expectedHeight: Int,
-    ): Boolean {
+    ): Boolean = readStreamBounds(input) == (expectedWidth to expectedHeight)
+
+    override fun readStreamBounds(input: InputStream): Pair<Int, Int>? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         input.use { BitmapFactory.decodeStream(it, null, opts) }
-        return opts.outWidth == expectedWidth && opts.outHeight == expectedHeight
+        return if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
     }
 
-    private fun loadPixels(bitmap: Bitmap): IntArrayPixelSource {
+    private fun decode(file: File, unpremultiplied: Boolean): Bitmap =
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, _, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = false
+            decoder.isUnpremultipliedRequired = unpremultiplied
+        }
+
+    /**
+     * Copies the pixels exactly as decoded, still in the image's own colour space. `getPixels` would
+     * convert them to sRGB, which no longer matches a colour profile copied from the source.
+     */
+    private fun loadRawPixels(bitmap: Bitmap): IntArrayPixelSource {
+        val stride = bitmap.rowBytes / 4
+        val raw = IntArray(stride * bitmap.height)
+        bitmap.copyPixelsToBuffer(IntBuffer.wrap(raw))
+        return IntArrayPixelSource.fromRgba8888(bitmap.width, bitmap.height, bitmap.hasAlpha(), raw, stride)
+    }
+
+    /** Copies the pixels converted to sRGB (`getPixels` always returns sRGB). */
+    private fun loadSrgbPixels(bitmap: Bitmap): IntArrayPixelSource {
         val w = bitmap.width
         val h = bitmap.height
         val pixels = IntArray(w * h)

@@ -3,5 +3,6 @@
     <string name="tile_label">Auto-HD</string>
     <string name="tile_on">On</string>
     <string name="tile_off">Off</string>
+    <string name="tile_needs_access">Needs access</string>
     <string name="share_hd_label">WhatsApp HD</string>
 </resources>

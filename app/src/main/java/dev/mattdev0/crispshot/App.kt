@@ -60,6 +60,10 @@ class App : Application(), Configuration.Provider {
                 override suspend fun appendLog(entry: LogEntry) {
                     settings.appendLog(entry)
                 }
+
+                override suspend fun markRestored(mediaId: Long) {
+                    settings.markRestored(mediaId)
+                }
             },
             logInfo = { msg -> Log.i(LOG_TAG, msg) },
             logWarn = { msg -> Log.w(LOG_TAG, msg) },

@@ -1,7 +1,9 @@
 package dev.mattdev0.crispshot.watch
 
 import dev.mattdev0.crispshot.data.LogEntry
+import dev.mattdev0.crispshot.media.BackupMetadata
 import dev.mattdev0.crispshot.media.MediaRow
+import dev.mattdev0.crispshot.media.RestoreResult
 import dev.mattdev0.crispshot.media.WriteResult
 import dev.mattdev0.crispshot.policy.Decision
 import dev.mattdev0.crispshot.policy.HdPolicy
@@ -10,6 +12,9 @@ import dev.mattdev0.crispshot.policy.ProcessedSize
 import dev.mattdev0.crispshot.policy.ScreenshotFilter
 import dev.mattdev0.crispshot.policy.ScreenshotSource
 import dev.mattdev0.crispshot.policy.SkipReason
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Minimal MediaStore query interface for [ScreenshotProcessor]. */
 interface ScreenshotStore {
@@ -20,6 +25,16 @@ interface ScreenshotStore {
 /** Minimal write interface for [ScreenshotProcessor]. */
 interface ProcessorWriter {
     suspend fun process(row: MediaRow, plan: ScalePlan): WriteResult
+
+    /** Puts the original back; [beforeWrite] runs once the backup is found, before the file is touched. */
+    suspend fun restore(
+        mediaId: Long,
+        currentRow: MediaRow? = null,
+        beforeWrite: suspend (BackupMetadata) -> Unit = {},
+    ): RestoreResult
+
+    /** Repairs files left half-written by an earlier run; returns how many were put back. */
+    suspend fun recoverInterrupted(): Int
 }
 
 /** Settings and policy state interface for [ScreenshotProcessor]. */
@@ -29,10 +44,12 @@ interface ProcessorState {
     suspend fun getProcessed(): Map<Long, ProcessedSize>
     suspend fun markProcessed(mediaId: Long, size: ProcessedSize)
     suspend fun appendLog(entry: LogEntry)
+    suspend fun markRestored(mediaId: Long)
 }
 
 /**
- * Stateless per-batch screenshot processor shared by [ScreenshotJobService] and JVM unit tests.
+ * Per-batch screenshot processor shared by [ScreenshotJobService], the app's Restore button and JVM
+ * unit tests. Batches, restores and recovery run one at a time, so each sees the others' records.
  */
 class ScreenshotProcessor(
     private val store: ScreenshotStore,
@@ -44,11 +61,15 @@ class ScreenshotProcessor(
     private val logInfo: (String) -> Unit = {},
     private val logWarn: (String) -> Unit = {},
 ) {
+    private val lock = Mutex()
+
     /** Processes specific media [ids], or scans recent screenshots when [ids] is null. */
-    suspend fun processIds(ids: List<Long>?) {
+    suspend fun processIds(ids: List<Long>?): Unit = lock.withLock {
+        recoverLocked()
+
         if (!state.isEnabled()) {
             logInfo("processor skipped: Auto-HD disabled")
-            return
+            return@withLock
         }
 
         val policy = state.getPolicy()
@@ -58,14 +79,74 @@ class ScreenshotProcessor(
             val sinceEpochSec = clockSec() - policy.recentWindowSec
             val rows = store.queryRecent(sinceEpochSec, policy.sources)
             for (row in rows) {
-                handleCandidate(row, policy, processed)
+                isolate(row.id) { handleCandidate(row, policy, processed) }
             }
-            return
+            return@withLock
         }
 
         for (id in ids.distinct()) {
-            val row = store.queryById(id) ?: continue
-            handleCandidate(row, policy, processed)
+            isolate(id) {
+                val row = store.queryById(id)
+                if (row != null) handleCandidate(row, policy, processed)
+            }
+        }
+    }
+
+    /** Repairs screenshots left half-written by an earlier run (see [ProcessorWriter.recoverInterrupted]). */
+    suspend fun recoverInterrupted(): Int = lock.withLock { recoverLocked() }
+
+    /**
+     * Puts the original of [mediaId] back. The original's size is recorded before the file is written,
+     * because the write itself triggers the job, which must then see it as already handled rather than
+     * as a new edit to enlarge. If the restore fails, the earlier record is put back. Errors come
+     * back as [RestoreResult.Failure] rather than being thrown at the caller.
+     */
+    suspend fun restore(mediaId: Long): RestoreResult = lock.withLock {
+        try {
+            restoreLocked(mediaId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logWarn("restore failed for id=$mediaId: ${e.message ?: e::class.java.simpleName}")
+            RestoreResult.Failure(e.message ?: e::class.java.simpleName)
+        }
+    }
+
+    private suspend fun restoreLocked(mediaId: Long): RestoreResult {
+        val previous = state.getProcessed()[mediaId]
+        var recorded = false
+        val result = writer.restore(mediaId, store.queryById(mediaId)) { original ->
+            state.markProcessed(mediaId, ProcessedSize(original.width, original.height))
+            recorded = true
+        }
+        when (result) {
+            is RestoreResult.Success -> state.markRestored(mediaId)
+            is RestoreResult.Failure -> if (recorded && previous != null) state.markProcessed(mediaId, previous)
+        }
+        return result
+    }
+
+    private suspend fun recoverLocked(): Int {
+        val repaired = try {
+            writer.recoverInterrupted()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logWarn("recovery failed: ${e.message ?: e::class.java.simpleName}")
+            0
+        }
+        if (repaired > 0) logInfo("recovery put back $repaired half-written screenshot(s)")
+        return repaired
+    }
+
+    /** Keeps an error on one screenshot (for example a settings write on a full disk) from stopping the batch. */
+    private inline fun isolate(id: Long, block: () -> Unit) {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logWarn("error on id=$id: ${e.message ?: e::class.java.simpleName}")
         }
     }
 
@@ -120,6 +201,25 @@ class ScreenshotProcessor(
                         logWarn(
                             "failed id=${result.mediaId} name=${result.displayName} " +
                                 "restored=${result.restoredFromBackup} reason=${result.reason}",
+                        )
+                        // Don't retry this version of the file: rolling back is itself a change that
+                        // triggers the job again. An edit (a new size) is still handled.
+                        val size = ProcessedSize(row.width, row.height)
+                        processed[row.id] = size
+                        state.markProcessed(row.id, size)
+                        state.appendLog(
+                            LogEntry(
+                                mediaId = row.id,
+                                displayName = row.displayName,
+                                oldWidth = row.width,
+                                oldHeight = row.height,
+                                newWidth = decision.plan.targetWidth,
+                                newHeight = decision.plan.targetHeight,
+                                elapsedMs = 0L,
+                                writePath = null,
+                                timestampMs = clockMs(),
+                                failure = result.reason,
+                            ),
                         )
                     }
                 }

@@ -40,39 +40,36 @@ class InPlaceWriterTest {
         sizeBytes = originalBytes.size.toLong(),
     )
 
+    /** Like MediaStore's "wt": opening empties the file, and a failed write leaves what was written. */
     private class FakeMediaIo(initialBytes: ByteArray) : MediaIo {
         var bytes: ByteArray = initialBytes.copyOf()
         var lastModifiedSec: Long = 0L
         var rescanCount: Int = 0
         var dimsAfterRescan: Pair<Int, Int>? = 2160 to 4800
-        var throwOnNthWrite: Int? = null
+        /** Which writes (1-based) fail; the default fails none. */
+        var failWrite: (Int) -> Boolean = { false }
         private var writeCount = 0
 
         override fun openRead(row: MediaRow): InputStream = ByteArrayInputStream(bytes.copyOf())
 
         override fun openWriteTruncate(row: MediaRow): WriteOpenResult {
             writeCount++
-            val failOn = throwOnNthWrite
+            val fails = failWrite(writeCount)
+            bytes = ByteArray(0)
             val stream = object : OutputStream() {
                 private val buffer = ByteArrayOutputStream()
                 override fun write(b: Int) {
-                    if (failOn != null && writeCount == failOn) {
-                        throw IOException("simulated disk full")
-                    }
+                    if (fails) throw IOException("simulated disk full")
                     buffer.write(b)
                 }
 
                 override fun write(b: ByteArray, off: Int, len: Int) {
-                    if (failOn != null && writeCount == failOn) {
-                        throw IOException("simulated disk full")
-                    }
+                    if (fails) throw IOException("simulated disk full")
                     buffer.write(b, off, len)
                 }
 
                 override fun close() {
-                    if (failOn == null || writeCount != failOn) {
-                        bytes = buffer.toByteArray()
-                    }
+                    bytes = buffer.toByteArray()
                 }
             }
             return WriteOpenResult(stream, WritePath.MEDIASTORE)
@@ -106,6 +103,13 @@ class InPlaceWriterTest {
             input.use { it.readBytes() }
             return targetBoundsOk
         }
+
+        /** Test payloads end in their size, e.g. "UPSCALED_2160x4800"; a cut-off payload has none. */
+        override fun readStreamBounds(input: InputStream): Pair<Int, Int>? {
+            val text = input.use { it.readBytes() }.decodeToString()
+            val match = Regex("""(\d+)x(\d+)$""").find(text) ?: return null
+            return match.groupValues[1].toInt() to match.groupValues[2].toInt()
+        }
     }
 
     @Test
@@ -128,6 +132,7 @@ class InPlaceWriterTest {
         assertEquals(1, mediaIo.rescanCount)
         assertTrue(backupStore.hasBackup(555L))
         assertArrayEquals(originalBytes, requireNotNull(backupStore.openBackupStream(555L)).use { it.readBytes() })
+        assertTrue(backupStore.interruptedWrites().isEmpty())
     }
 
     @Test
@@ -135,7 +140,7 @@ class InPlaceWriterTest {
         val backupStore = BackupStore(tempFolder.newFolder("originals"))
         val cacheDir = tempFolder.newFolder("cache")
         val mediaIo = FakeMediaIo(originalBytes).apply {
-            throwOnNthWrite = 1
+            failWrite = { it == 1 }
         }
         val writer = InPlaceWriter(mediaIo, backupStore, FakeScaler(upscaledBytes), cacheDir)
 
@@ -147,6 +152,7 @@ class InPlaceWriterTest {
         assertArrayEquals(originalBytes, mediaIo.bytes)
         assertEquals(1, mediaIo.rescanCount)
         assertEquals(1_760_000_010L, mediaIo.lastModifiedSec)
+        assertTrue(backupStore.interruptedWrites().isEmpty())
     }
 
     @Test
@@ -246,5 +252,117 @@ class InPlaceWriterTest {
         val failure = result as WriteResult.Failure
         assertFalse(failure.restoredFromBackup)
         assertFalse(backupStore.hasBackup(555L))
+    }
+
+    @Test
+    fun process_writeAndRollbackFail_keepsMarkerSoTheNextRunRepairsTheFile() = runTest {
+        val backupStore = BackupStore(tempFolder.newFolder("originals"))
+        val cacheDir = tempFolder.newFolder("cache")
+        val mediaIo = FakeMediaIo(originalBytes).apply {
+            failWrite = { it <= 2 } // the write and the rollback both fail
+        }
+        val writer = InPlaceWriter(mediaIo, backupStore, FakeScaler(upscaledBytes), cacheDir)
+
+        val result = writer.process(sampleRow(), plan)
+
+        assertTrue(result is WriteResult.Failure)
+        assertFalse((result as WriteResult.Failure).restoredFromBackup)
+        assertEquals(0, mediaIo.bytes.size)
+        assertEquals(listOf(555L), backupStore.interruptedWrites().map { it.mediaId })
+
+        mediaIo.failWrite = { false }
+        assertEquals(1, writer.recoverInterrupted())
+        assertArrayEquals(originalBytes, mediaIo.bytes)
+        assertTrue(backupStore.interruptedWrites().isEmpty())
+    }
+
+    private fun interruptedSetup(currentBytes: ByteArray): Triple<BackupStore, FakeMediaIo, InPlaceWriter> {
+        val backupStore = BackupStore(tempFolder.newFolder("originals"))
+        backupStore.save(sampleRow(), ByteArrayInputStream(originalBytes))
+        backupStore.markWriteStarted(WriteMarker(555L, 2160, 4800, upscaledBytes.size.toLong()))
+        val mediaIo = FakeMediaIo(currentBytes)
+        val writer = InPlaceWriter(mediaIo, backupStore, FakeScaler(upscaledBytes), tempFolder.newFolder("cache"))
+        return Triple(backupStore, mediaIo, writer)
+    }
+
+    @Test
+    fun recoverInterrupted_putsBackAFileCutOffMidWrite() = runTest {
+        val (backupStore, mediaIo, writer) = interruptedSetup(upscaledBytes.copyOf(9))
+
+        assertEquals(1, writer.recoverInterrupted())
+
+        assertArrayEquals(originalBytes, mediaIo.bytes)
+        assertEquals(1_760_000_010L, mediaIo.lastModifiedSec)
+        assertTrue(backupStore.interruptedWrites().isEmpty())
+    }
+
+    @Test
+    fun recoverInterrupted_putsBackAFileEmptiedBeforeAnyBytes() = runTest {
+        val (_, mediaIo, writer) = interruptedSetup(ByteArray(0))
+
+        assertEquals(1, writer.recoverInterrupted())
+
+        assertArrayEquals(originalBytes, mediaIo.bytes)
+    }
+
+    @Test
+    fun recoverInterrupted_keepsAWriteThatFinished() = runTest {
+        val (backupStore, mediaIo, writer) = interruptedSetup(upscaledBytes)
+
+        assertEquals(0, writer.recoverInterrupted())
+
+        assertArrayEquals(upscaledBytes, mediaIo.bytes)
+        assertEquals(1, mediaIo.rescanCount)
+        assertTrue(backupStore.interruptedWrites().isEmpty())
+    }
+
+    @Test
+    fun recoverInterrupted_leavesAFileEditedSinceAlone() = runTest {
+        val cropped = "CROP_1080x1300".encodeToByteArray()
+        val (backupStore, mediaIo, writer) = interruptedSetup(cropped)
+
+        assertEquals(0, writer.recoverInterrupted())
+
+        assertArrayEquals(cropped, mediaIo.bytes)
+        assertTrue(backupStore.interruptedWrites().isEmpty())
+    }
+
+    @Test
+    fun recoverInterrupted_keepsTheMarkerWhileTheFileCantBeRead() = runTest {
+        val backupStore = BackupStore(tempFolder.newFolder("originals"))
+        backupStore.save(sampleRow(), ByteArrayInputStream(originalBytes))
+        backupStore.markWriteStarted(WriteMarker(555L, 2160, 4800, upscaledBytes.size.toLong()))
+        val unreadable = object : MediaIo {
+            override fun openRead(row: MediaRow): InputStream = throw SecurityException("no access")
+            override fun openWriteTruncate(row: MediaRow): WriteOpenResult = error("should not write")
+            override fun setLastModified(row: MediaRow, dateModifiedSec: Long) = Unit
+            override suspend fun rescan(row: MediaRow) = Unit
+            override suspend fun queryDims(id: Long): Pair<Int, Int>? = null
+        }
+        val writer = InPlaceWriter(unreadable, backupStore, FakeScaler(upscaledBytes), tempFolder.newFolder("cache"))
+
+        assertEquals(0, writer.recoverInterrupted())
+
+        assertEquals(listOf(555L), backupStore.interruptedWrites().map { it.mediaId })
+    }
+
+    @Test
+    fun restore_runsBeforeWriteWhileTheFileIsUnchanged() = runTest {
+        val backupStore = BackupStore(tempFolder.newFolder("originals"))
+        val mediaIo = FakeMediaIo(originalBytes)
+        val writer = InPlaceWriter(mediaIo, backupStore, FakeScaler(upscaledBytes), tempFolder.newFolder("cache"))
+        assertTrue(writer.process(sampleRow(), plan) is WriteResult.Success)
+
+        var bytesAtCallback: ByteArray? = null
+        var sizeAtCallback: Pair<Int, Int>? = null
+        val result = writer.restore(555L) { original ->
+            bytesAtCallback = mediaIo.bytes.copyOf()
+            sizeAtCallback = original.width to original.height
+        }
+
+        assertTrue(result is RestoreResult.Success)
+        assertArrayEquals(upscaledBytes, bytesAtCallback)
+        assertEquals(1080 to 2400, sizeAtCallback)
+        assertArrayEquals(originalBytes, mediaIo.bytes)
     }
 }

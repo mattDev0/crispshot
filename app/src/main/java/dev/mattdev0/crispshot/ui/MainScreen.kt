@@ -108,6 +108,7 @@ fun MainScreen(
             item {
                 AutoHdHeroCard(
                     enabled = autoHdEnabled,
+                    accessGranted = setup.allFilesGranted,
                     jobScheduled = jobScheduled,
                     onToggle = onToggleAutoHd,
                 )
@@ -202,23 +203,26 @@ private fun ExpressiveSwitch(
 @Composable
 private fun AutoHdHeroCard(
     enabled: Boolean,
+    accessGranted: Boolean,
     jobScheduled: Boolean,
     onToggle: (Boolean) -> Unit,
 ) {
+    // On, but every screenshot is skipped until all-files access is back.
+    val blocked = enabled && !accessGranted
     val containerColor by animateColorAsState(
-        targetValue = if (enabled) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
+        targetValue = when {
+            blocked -> MaterialTheme.colorScheme.errorContainer
+            enabled -> MaterialTheme.colorScheme.primaryContainer
+            else -> MaterialTheme.colorScheme.surfaceContainerHigh
         },
         animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
         label = "autoHdContainerColor",
     )
     val contentColor by animateColorAsState(
-        targetValue = if (enabled) {
-            MaterialTheme.colorScheme.onPrimaryContainer
-        } else {
-            MaterialTheme.colorScheme.onSurface
+        targetValue = when {
+            blocked -> MaterialTheme.colorScheme.onErrorContainer
+            enabled -> MaterialTheme.colorScheme.onPrimaryContainer
+            else -> MaterialTheme.colorScheme.onSurface
         },
         animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
         label = "autoHdContentColor",
@@ -250,6 +254,7 @@ private fun AutoHdHeroCard(
                 )
                 Spacer(Modifier.height(2.dp))
                 val stateLabel = when {
+                    blocked -> "Needs all-files access. New screenshots aren't being enlarged"
                     enabled && jobScheduled -> "Active — system-triggered on new screenshots"
                     enabled -> "Enabled — scheduling system trigger…"
                     else -> "Paused. Screenshots stay at their original size"
@@ -488,13 +493,24 @@ private fun LogEntryRow(
         ),
         supportingContent = {
             Column {
+                val failure = entry.failure
+                if (failure != null) {
+                    Text(
+                        text = "Couldn't enlarge: $failure",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Text(
+                        text = "${entry.oldWidth}×${entry.oldHeight} → ${entry.newWidth}×${entry.newHeight} (${entry.elapsedMs} ms)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
                 Text(
-                    text = "${entry.oldWidth}×${entry.oldHeight} → ${entry.newWidth}×${entry.newHeight} (${entry.elapsedMs} ms)",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = "$timeText · ${entry.writePath.name}",
+                    text = listOfNotNull(timeText, entry.writePath?.name).joinToString(" · "),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -502,6 +518,11 @@ private fun LogEntryRow(
         },
         trailingContent = {
             when {
+                entry.failure != null -> Text(
+                    text = "Failed",
+                    style = MaterialTheme.typography.labelLargeEmphasized,
+                    color = MaterialTheme.colorScheme.error,
+                )
                 entry.restored -> Text(
                     text = "Restored",
                     style = MaterialTheme.typography.labelLargeEmphasized,
